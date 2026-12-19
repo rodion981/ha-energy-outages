@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from uuid import uuid4
 
@@ -35,6 +36,7 @@ from .const import (
 SKIP_LOCALITY = "__skip__"
 PREVIOUS_LOCALITY = "__back__"
 RETRY_LOCALITY = "__retry__"
+_LOGGER = logging.getLogger(__name__)
 
 
 def select(choices: dict[str, str]) -> SelectSelector:
@@ -71,6 +73,14 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
     async def _async_api(self) -> AlertsEnergyApi:
         return await async_get_api(self.hass)
 
+    def _api_error_details(
+        self, step: str, error: AlertsEnergyApiError
+    ) -> dict[str, str]:
+        """Expose allowlisted diagnostics, never third-party exception text."""
+        detail = error.diagnostic
+        _LOGGER.warning("Alerts Energy setup failed at %s: %s", step, detail)
+        return {"error_detail": detail}
+
     def _retry_schema(self, back_label: str) -> vol.Schema:
         """Offer retry or return to a working choice when a source has no data."""
         return vol.Schema(
@@ -106,11 +116,13 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         areas: dict[str, Territory] = {}
+        details: dict[str, str] = {}
         try:
             api = await self._async_api()
             areas = {item.slug: item for item in await api.async_get_areas()}
-        except AlertsEnergyApiError:
+        except AlertsEnergyApiError as err:
             errors["base"] = "cannot_connect"
+            details = self._api_error_details(step_id, err)
         else:
             if not areas:
                 errors["base"] = "no_areas"
@@ -151,7 +163,7 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
             step_id=step_id,
             data_schema=schema if choices else vol.Schema({}),
             errors=errors,
-            description_placeholders={"source_url": SITE_URL},
+            description_placeholders={"source_url": SITE_URL, **details},
         )
 
     async def async_step_locality(
@@ -161,14 +173,16 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
         errors: dict[str, str] = {}
         parent = self._parents[-1]
         children: dict[str, Territory] = {}
+        details: dict[str, str] = {}
         try:
             api = await self._async_api()
             children = {
                 item.katottg: item
                 for item in await api.async_get_children(parent.katottg)
             }
-        except AlertsEnergyApiError:
+        except AlertsEnergyApiError as err:
             errors["base"] = "cannot_connect"
+            details = self._api_error_details("locality", err)
         else:
             if not children:
                 errors["base"] = "no_localities"
@@ -208,7 +222,7 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
             step_id="locality",
             data_schema=vol.Schema({vol.Required("locality"): select(choices)}),
             errors=errors,
-            description_placeholders={"territory": parent.name},
+            description_placeholders={"territory": parent.name, **details},
         )
 
     async def async_step_operator(
@@ -221,11 +235,13 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
             )
         errors: dict[str, str] = {}
         operators: dict[str, str] = {}
+        details: dict[str, str] = {}
         try:
             api = await self._async_api()
             operators = await api.async_get_operators(self._selection[CONF_AREA])
-        except AlertsEnergyApiError:
+        except AlertsEnergyApiError as err:
             errors["base"] = "cannot_connect"
+            details = self._api_error_details("operator", err)
         else:
             if not operators:
                 errors["base"] = "no_operators"
@@ -258,7 +274,7 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
                 else "Choose another region"
             ),
             errors=errors,
-            description_placeholders={"area": self._selection["area_name"]},
+            description_placeholders={"area": self._selection["area_name"], **details},
         )
 
     async def async_step_queue(
@@ -271,11 +287,13 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
         area = self._selection[CONF_AREA]
         operator = self._selection[CONF_OPERATOR]
         self._queues = []
+        details: dict[str, str] = {}
         try:
             api = await self._async_api()
             self._queues = await api.async_get_queues(operator, area)
-        except AlertsEnergyApiError:
+        except AlertsEnergyApiError as err:
             errors["base"] = "cannot_connect"
+            details = self._api_error_details("queue", err)
         else:
             if not self._queues:
                 errors["base"] = "no_queues"
@@ -353,7 +371,10 @@ class AlertsEnergyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type:
                 else "Choose another operator"
             ),
             errors=errors,
-            description_placeholders={"operator": self._selection["operator_name"]},
+            description_placeholders={
+                "operator": self._selection["operator_name"],
+                **details,
+            },
         )
 
 

@@ -182,6 +182,10 @@ Update through HACS and restart Home Assistant. Configured entries and their ent
 
 ## Support and development
 
+If adding or reconfiguring the integration fails, the form now includes the safe technical reason, such as `HTTP 403`, `HTTP 429`, `Request timed out` or `Invalid JSON`. The same reason and setup step are recorded as a warning in **Settings → System → Logs**. `Request deferred; last failure: HTTP 429; retry_after=… s` means no new request was sent and shows the previous failure and remaining wait. A 403 alone does not prove that a key was disabled. API keys, instance UUIDs, headers, raw exceptions and response bodies are excluded from these messages. Include the error, step and time when reporting a problem.
+
+Directory caches and request deadlines survive restarts, reducing repeated setup requests. The API uses an isolated Home Assistant-managed session with implicit GET retries disabled; other integrations' HTTP sessions are unaffected. Schedule polling remains at least 15 minutes per region. Directory methods have their own cached deadlines; there is no new global pause across regions.
+
 Report bugs and suggestions through [GitHub Issues](https://github.com/rodion981/ha-energy-outages/issues). Include your integration/HA versions, the region/operator/queue and diagnostics; never include passwords or tokens.
 
 [Development and checks](./CONTRIBUTING.md) · [Changelog](./CHANGELOG.md) · [Releases](https://github.com/rodion981/ha-energy-outages/releases)
