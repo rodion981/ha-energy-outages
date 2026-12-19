@@ -46,7 +46,7 @@
       "invalid_entry": "The configuration entry could not be found."
     },
     "error": {
-      "cannot_connect": "Cannot retrieve Alerts Energy data. Check the connection and try again.",
+      "cannot_connect": "Cannot retrieve Alerts Energy data. Reason: {error_detail}. Details are also recorded in the Home Assistant log.",
       "no_queues": "The source has not published any queues for this operator yet.",
       "invalid_queue": "This queue is no longer available. Select an exact queue from the list.",
       "no_areas": "The source returned no regions. Try again later.",

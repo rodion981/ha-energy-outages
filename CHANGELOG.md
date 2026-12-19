@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.7.2 (2026-12-19)
+
+- Show safe setup/reconfiguration failure details in the form and warning log: HTTP status, timeout, connection, JSON, response validation or storage error. Preserve the original failure and retry countdown while a request is deferred, including after restart.
+- Prevent hidden aiohttp GET retries with an isolated HA-managed API session; leave the shared HA session unchanged. Persist directory caches and their request deadlines alongside regional schedules. Keep per-area quotas, UUID, entities and polling intervals unchanged.
+- У формі додавання/переналаштування та журналі показується безпечна причина помилки: HTTP-код, timeout, з'єднання, JSON, формат відповіді або сховище. Причина й час очікування повтору зберігаються після перезапуску без ключа, заголовків чи тіла відповіді.
+- Прибрано прихований повтор GET у виділеній HA-managed сесії API; спільна сесія HA незмінна. Кеш довідників і терміни запитів тепер зберігаються між перезапусками. Ліміти областей, UUID, сутності й налаштовані інтервали опитування збережено.
+
 ## v2.7.1 (2026-10-31)
 
 - Use the matching source date after Kyiv midnight so an already published tomorrow schedule remains usable as today, including cached/offline startup, forecasts, calendar and source checks. Preserve source dates, request limits, health timestamps and emergency validation; never carry yesterday's announcements forward.

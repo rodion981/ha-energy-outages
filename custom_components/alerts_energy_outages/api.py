@@ -14,8 +14,9 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, ContentTypeError
+from homeassistant.config_entries import current_entry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -29,6 +30,30 @@ from .const import (
 )
 
 STORAGE_KEY = f"{DOMAIN}.api"
+
+
+def _persisted_path(path: str) -> bool:
+    """Allow only supported directory and schedule request paths."""
+    return bool(
+        re.fullmatch(
+            r"atus(?:/UA[0-9]{17})?|source-registry/areas/[a-z0-9-]+/(?:suppliers|shutdowns)",
+            path,
+        )
+    )
+
+
+def _async_create_api_session(hass: HomeAssistant) -> ClientSession:
+    """Create an isolated session owned by Home Assistant until shutdown."""
+    token = current_entry.set(None)
+    try:
+        session = async_create_clientsession(hass)
+    finally:
+        current_entry.reset(token)
+    # aiohttp may silently retry GET on a stale connection, bypassing our quota.
+    # Isolate this private compatibility shim to our dedicated session only.
+    if hasattr(session, "_retry_connection"):
+        session._retry_connection = False
+    return session
 
 
 async def async_get_api(hass: HomeAssistant) -> AlertsEnergyApi:
@@ -46,7 +71,10 @@ async def async_get_api(hass: HomeAssistant) -> AlertsEnergyApi:
                     raise ValueError
             except ValueError:
                 identity = str(uuid4())
-            api = AlertsEnergyApi(async_get_clientsession(hass), identity, store)
+            session = domain_data.get("_api_session")
+            if session is None:
+                session = domain_data["_api_session"] = _async_create_api_session(hass)
+            api = AlertsEnergyApi(session, identity, store)
             api.restore(stored.get("requests"))
             # Save identity before sending any request.
             await api.async_save()
@@ -92,10 +120,62 @@ class AlertsEnergyApiError(Exception):
         *,
         reason: Literal["connection_error", "invalid"] = "connection_error",
         retry_after: float = RETRY_INTERVAL_SECONDS,
+        code: str = "connection_error",
+        http_status: int | None = None,
+        deferred: bool = False,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.retry_after = retry_after
+        self.code = (
+            code
+            if isinstance(code, str)
+            and code
+            in {
+                "connection_error",
+                "timeout",
+                "invalid_json",
+                "invalid_response",
+                "storage_error",
+                "interrupted",
+                "http_error",
+            }
+            else "connection_error"
+        )
+        self.http_status = (
+            http_status
+            if type(http_status) is int and 100 <= http_status <= 599
+            else None
+        )
+        self.deferred = deferred
+
+    @property
+    def diagnostic(self) -> str:
+        """Return only fixed, explicitly permitted technical details."""
+        descriptions = {
+            "connection_error": "Connection error",
+            "timeout": "Request timed out",
+            "invalid_json": "Invalid JSON",
+            "invalid_response": "Invalid response",
+            "storage_error": "Storage error",
+            "interrupted": "Previous request interrupted before completion",
+            "http_error": "HTTP error",
+        }
+        description = descriptions[self.code]
+        if self.code == "http_error" and self.http_status is not None:
+            description = f"HTTP {self.http_status}"
+        if self.deferred:
+            description = "Request deferred; last failure: " + description
+        if self.deferred or (self.code == "http_error" and self.http_status == 429):
+            try:
+                if (
+                    math.isfinite(self.retry_after)
+                    and 0 <= self.retry_after <= 1_000_000_000
+                ):
+                    description += f"; retry_after={math.ceil(self.retry_after)} s"
+            except (TypeError, OverflowError):
+                pass
+        return description
 
 
 class AlertsEnergyApi:
@@ -121,8 +201,7 @@ class AlertsEnergyApi:
         for path, state in stored.items():
             if (
                 not isinstance(path, str)
-                or not path.startswith("source-registry/areas/")
-                or not path.endswith("/shutdowns")
+                or not _persisted_path(path)
                 or not isinstance(state, dict)
             ):
                 continue
@@ -147,6 +226,20 @@ class AlertsEnergyApi:
                 else "connection_error",
                 "failed": bool(state.get("failed", True)),
             }
+            error = AlertsEnergyApiError(
+                "",
+                code=state.get(
+                    "error_code",
+                    "invalid_response"
+                    if state.get("reason") == "invalid"
+                    else "connection_error",
+                ),
+                http_status=state.get("http_status"),
+            )
+            if self._requests[path]["failed"]:
+                self._requests[path].update(
+                    error_code=error.code, http_status=error.http_status
+                )
             if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
                 self._requests[path]["rows"] = rows
 
@@ -162,14 +255,14 @@ class AlertsEnergyApi:
                                 {
                                     path: state
                                     for path, state in self._requests.items()
-                                    if path.endswith("/shutdowns")
+                                    if _persisted_path(path)
                                 }
                             ),
                         }
                     )
                 except OSError:
                     raise AlertsEnergyApiError(
-                        "Cannot persist Alerts Energy API state"
+                        "Cannot persist Alerts Energy API state", code="storage_error"
                     ) from None
 
     @staticmethod
@@ -218,15 +311,32 @@ class AlertsEnergyApi:
                         "API request deferred until the allowed retry time",
                         reason=state.get("reason", "connection_error"),
                         retry_after=remaining,
+                        code=state.get(
+                            "error_code",
+                            "invalid_response"
+                            if state.get("reason") == "invalid"
+                            else "connection_error",
+                        ),
+                        http_status=state.get("http_status"),
+                        deferred=True,
                     )
                 return deepcopy(state["rows"])
             # Record the attempt durably before network IO, including cancellation.
+            previous = dict(state)
             state.update(
                 next_request=now + RETRY_INTERVAL_SECONDS,
                 failed=True,
                 reason="connection_error",
+                error_code="interrupted",
+                http_status=None,
             )
-            await self.async_save()
+            try:
+                await self.async_save()
+            except AlertsEnergyApiError:
+                # No HTTP request was sent; allow a later durable-save attempt.
+                state.clear()
+                state.update(previous)
+                raise
             try:
                 rows = await self._async_fetch_rows(path)
             except AlertsEnergyApiError as err:
@@ -241,11 +351,17 @@ class AlertsEnergyApi:
                 state.update(
                     failures=failures,
                     reason=err.reason,
+                    error_code=err.code,
+                    http_status=err.http_status,
                     next_request=dt_util.utcnow().timestamp() + delay,
                 )
                 await self.async_save()
                 raise AlertsEnergyApiError(
-                    str(err), reason=err.reason, retry_after=delay
+                    str(err),
+                    reason=err.reason,
+                    retry_after=delay,
+                    code=err.code,
+                    http_status=err.http_status,
                 ) from None
             state.update(
                 rows=rows,
@@ -254,6 +370,8 @@ class AlertsEnergyApi:
                 failures=0,
                 next_request=dt_util.utcnow().timestamp() + RETRY_INTERVAL_SECONDS,
             )
+            state.pop("error_code", None)
+            state.pop("http_status", None)
             await self.async_save()
             return deepcopy(rows)
 
@@ -276,6 +394,8 @@ class AlertsEnergyApi:
                 if response.status >= 300:
                     raise AlertsEnergyApiError(
                         f"Alerts Energy API returned HTTP {response.status}",
+                        code="http_error",
+                        http_status=response.status,
                         retry_after=self._retry_after(
                             response.headers.get("Retry-After")
                         ),
@@ -289,18 +409,61 @@ class AlertsEnergyApi:
                 reason="invalid"
                 if isinstance(err, (ValueError, ContentTypeError))
                 else "connection_error",
+                code="invalid_json"
+                if isinstance(err, (ValueError, ContentTypeError))
+                else "timeout"
+                if isinstance(err, TimeoutError)
+                else "connection_error",
             ) from None
 
         if not isinstance(payload, list) or any(
             not isinstance(item, dict) for item in payload
         ):
-            raise AlertsEnergyApiError("Unexpected response format", reason="invalid")
-        return [normalize_row(row) for row in payload]
+            raise AlertsEnergyApiError(
+                "Unexpected response format", reason="invalid", code="invalid_response"
+            )
+        rows = [normalize_row(row) for row in payload]
+        if path == "atus" or path.startswith("atus/"):
+            self._parse_territories(rows, None if path == "atus" else path[5:])
+            fields = {
+                "katottg",
+                "parent_katottg",
+                "slug",
+                "name",
+                "full_name",
+                "category",
+                "level",
+            }
+        elif path.endswith("/suppliers"):
+            self._parse_operators(rows, path.split("/")[2])
+            fields = {"areaSlug", "slug", "supplierName"}
+        else:
+            return rows
+        # Persist only validated directory fields, never arbitrary response data.
+        return [
+            {
+                key: value
+                for key, value in row.items()
+                if key in fields
+                and (
+                    key != "full_name"
+                    or (row["level"] < 4 and isinstance(value, str) and bool(value))
+                )
+            }
+            for row in rows
+        ]
 
     async def _async_get_territories(self, parent: str | None) -> list[Territory]:
         """Validate directory records and their parent before offering choices."""
         path = "atus" if parent is None else f"atus/{quote(parent, safe='')}"
         rows = await self._async_get_rows(path)
+        return self._parse_territories(rows, parent)
+
+    @staticmethod
+    def _parse_territories(
+        rows: list[dict[str, Any]], parent: str | None
+    ) -> list[Territory]:
+        """Validate fresh or restored directory rows before use."""
         result = []
         for row in rows:
             if (
@@ -315,7 +478,9 @@ class AlertsEnergyApi:
                 or not isinstance(row.get("category"), str)
                 or row.get("parent_katottg") != parent
             ):
-                raise AlertsEnergyApiError("Unexpected territory format")
+                raise AlertsEnergyApiError(
+                    "Unexpected territory format", code="invalid_response"
+                )
             # Some village full_name values incorrectly say 'city' in the source.
             name = row.get("full_name") if row["level"] < 4 else row["name"]
             result.append(
@@ -328,7 +493,9 @@ class AlertsEnergyApi:
                 )
             )
         if len({item.katottg for item in result}) != len(result):
-            raise AlertsEnergyApiError("Duplicate territory identifiers")
+            raise AlertsEnergyApiError(
+                "Duplicate territory identifiers", code="invalid_response"
+            )
         return sorted(result, key=lambda item: item.name)
 
     async def async_get_areas(self) -> list[Territory]:
@@ -344,6 +511,11 @@ class AlertsEnergyApi:
         rows = await self._async_get_rows(
             f"source-registry/areas/{quote(area, safe='')}/suppliers"
         )
+        return self._parse_operators(rows, area)
+
+    @staticmethod
+    def _parse_operators(rows: list[dict[str, Any]], area: str) -> dict[str, str]:
+        """Validate fresh or restored operator rows before use."""
         operators = {}
         for row in rows:
             if (
@@ -354,7 +526,9 @@ class AlertsEnergyApi:
                 or not row["supplierName"]
                 or row["slug"] in operators
             ):
-                raise AlertsEnergyApiError("Unexpected operator format")
+                raise AlertsEnergyApiError(
+                    "Unexpected operator format", code="invalid_response"
+                )
             operators[row["slug"]] = row["supplierName"]
         return operators
 
