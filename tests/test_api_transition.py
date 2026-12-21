@@ -9,9 +9,13 @@ from uuid import UUID
 
 import pytest
 from aiohttp import ClientError
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from pytest_homeassistant_custom_component.common import (
+    async_fire_time_changed,
+    async_fire_time_changed_exact,
+)
 
 from custom_components.alerts_energy_outages.api import (
     STORAGE_KEY,
@@ -22,9 +26,11 @@ from custom_components.alerts_energy_outages.api import (
 from custom_components.alerts_energy_outages.const import (
     API_BASE_URL,
     API_URL,
+    DATA_AREAS,
     DEFAULT_OPERATOR,
     DOMAIN,
 )
+from custom_components.alerts_energy_outages.coordinator import async_acquire_area
 from custom_components.alerts_energy_outages.credentials import API_KEY
 from custom_components.alerts_energy_outages.diagnostics import (
     async_get_config_entry_diagnostics,
@@ -54,7 +60,7 @@ async def tick(hass, freezer, seconds):
     when = dt_util.utcnow() + timedelta(seconds=seconds)
     freezer.move_to(when)
     async_fire_time_changed(hass, when)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 async def test_identity_shared_durable_and_headers(
@@ -89,21 +95,21 @@ async def test_flows_setup_reload_and_manual_refresh_share_quota(
     assert await api.async_get_queues(DEFAULT_OPERATOR)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     await coordinator.async_refresh()
     initial = coordinator.last_successful_update
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     await tick(hass, freezer, 899)
-    await hass.data[DOMAIN][entry.entry_id].async_refresh()
-    assert hass.data[DOMAIN][entry.entry_id].last_successful_update == initial
+    await entry.runtime_data.async_refresh()
+    assert entry.runtime_data.last_successful_update == initial
 
     def calls():
         return sum(str(call[1]) == API_URL for call in aioclient_mock.mock_calls)
 
     assert calls() == 1
     await tick(hass, freezer, 2)
-    await hass.data[DOMAIN][entry.entry_id].async_refresh()
+    await entry.runtime_data.async_refresh()
     assert calls() == 2
 
 
@@ -204,7 +210,7 @@ async def test_persisted_cache_starts_offline_with_truthful_health(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     ids = entity_ids(hass, entry)
-    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     assert not coordinator.last_update_success
     assert coordinator.last_successful_update == receipt
     assert hass.states.get(ids["today"]).state != "unavailable"
@@ -231,7 +237,7 @@ async def test_persisted_emergency_expires_but_dated_next_day_remains_usable(
     emergency["today_status"] = "EmergencyShutdowns"
     aioclient_mock.clear_requests()
     aioclient_mock.get(API_URL, json=[emergency])
-    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     await coordinator.async_refresh()
     assert hass.states.get(ids["today"]).state == "unavailable"
     assert await hass.config_entries.async_unload(entry.entry_id)
@@ -373,7 +379,7 @@ async def test_real_coordinator_timer_honors_long_retry_after(
     aioclient_mock.clear_requests()
     aioclient_mock.get(API_URL, status=429, headers={"Retry-After": "3600"})
     await tick(hass, freezer, 901)
-    source = hass.data[DOMAIN][entry.entry_id].source
+    source = entry.runtime_data.source
     assert not source.last_update_success
     assert source.update_interval == timedelta(hours=1)
     assert aioclient_mock.call_count == 1
@@ -381,6 +387,175 @@ async def test_real_coordinator_timer_honors_long_retry_after(
     assert aioclient_mock.call_count == 1
     await tick(hass, freezer, 2700)
     assert aioclient_mock.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(403, "http_error"), (429, "http_error"), (None, "timeout")],
+)
+async def test_runtime_diagnostics_expose_safe_api_failure_until_recovery(
+    hass, entry, schedule, aioclient_mock, freezer, status, code
+):
+    aioclient_mock.get(API_URL, json=[wire(schedule)])
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    adapter = entry.runtime_data
+    status_id = entity_ids(hass, entry)["data_status"]
+    original_time = adapter.last_successful_update
+    aioclient_mock.clear_requests()
+    sensitive = "test secret in upstream error"
+    if status is None:
+        aioclient_mock.get(API_URL, exc=TimeoutError(sensitive))
+    else:
+        aioclient_mock.get(
+            API_URL, status=status, headers={"Retry-After": "1800"}, text=sensitive
+        )
+
+    freezer.tick(900)
+    await adapter.async_refresh()
+    failure = await async_get_config_entry_diagnostics(hass, entry)
+    deadline = dt_util.utcnow() + timedelta(seconds=1800 if status else 900)
+    assert failure["api_error"] == {
+        "error_code": code,
+        "http_status": status,
+        "deferred": False,
+        "retry_not_before": deadline.isoformat(),
+    }
+    assert failure["last_successful_update"] == original_time.isoformat()
+    assert failure["data_is_cached"] is True
+    assert (
+        failure["data_status"] == hass.states.get(status_id).state == "connection_error"
+    )
+    assert sensitive not in json.dumps(failure)
+
+    await adapter.async_refresh()
+    deferred = await async_get_config_entry_diagnostics(hass, entry)
+    assert deferred["api_error"] == {**failure["api_error"], "deferred": True}
+    assert aioclient_mock.call_count == 1
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(API_URL, json=[wire(schedule)])
+    freezer.move_to(deadline)
+    await adapter.async_refresh()
+    recovered = await async_get_config_entry_diagnostics(hass, entry)
+    assert "api_error" not in recovered
+    assert recovered["data_status"] == "published"
+    assert recovered["data_is_cached"] is False
+    assert aioclient_mock.call_count == 1
+
+
+async def test_initial_setup_reports_persisted_api_cause(hass, aioclient_mock):
+    aioclient_mock.get(API_URL, status=429, headers={"Retry-After": "1800"})
+    api = await async_get_api(hass)
+    with pytest.raises(ConfigEntryNotReady, match="HTTP 429") as first:
+        await async_acquire_area(hass, api, "kyiv")
+    with pytest.raises(
+        ConfigEntryNotReady, match="Request deferred; last failure: HTTP 429"
+    ):
+        await async_acquire_area(hass, api, "kyiv")
+    if hasattr(ConfigEntryNotReady, "retry_after"):
+        assert first.value.retry_after == 1800
+    assert aioclient_mock.call_count == 1
+
+
+@pytest.mark.parametrize("scheduled", [True, False])
+async def test_reload_drains_regional_refresh_and_reuses_its_result(
+    hass, entry, schedule, aioclient_mock, freezer, scheduled
+):
+    aioclient_mock.get(API_URL, json=[wire(schedule)])
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    old = entry.runtime_data
+    ids = entity_ids(hass, entry)
+    api = await async_get_api(hass)
+    fetch = api._async_fetch_rows
+    shutdown = old.source.async_shutdown
+    started, finish, unloading = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    updated = deepcopy(schedule)
+    updated["today"][12] = 0
+    aioclient_mock.clear_requests()
+    aioclient_mock.get(API_URL, json=[wire(updated)])
+
+    async def pause_response(path):
+        rows = await fetch(path)
+        started.set()
+        await finish.wait()
+        return rows
+
+    async def observe_shutdown():
+        unloading.set()
+        await shutdown()
+
+    with (
+        patch.object(api, "_async_fetch_rows", side_effect=pause_response),
+        patch.object(old.source, "async_shutdown", side_effect=observe_shutdown),
+    ):
+        freezer.tick(902)
+        if scheduled:
+            async_fire_time_changed(hass, dt_util.utcnow())
+            refresh = None
+        else:
+            refresh = asyncio.create_task(old.async_refresh())
+        reload = None
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            reload = asyncio.create_task(
+                hass.config_entries.async_reload(entry.entry_id)
+            )
+            await asyncio.wait_for(unloading.wait(), 5)
+            await asyncio.sleep(0)
+            assert not reload.done()
+            assert hass.data[DOMAIN][DATA_AREAS][old.area] is old.source
+            assert old.source.data[0]["today"][12] == 2
+            assert await async_get_config_entry_diagnostics(hass, entry) == {
+                "error": "entry_not_loaded"
+            }
+            assert aioclient_mock.call_count == 1
+        finally:
+            finish.set()
+            if refresh:
+                await asyncio.wait_for(refresh, 5)
+            if reload:
+                await asyncio.wait_for(reload, 5)
+            await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert reload and reload.result()
+    new = entry.runtime_data
+    assert new.source is not old.source
+    assert entity_ids(hass, entry) == ids
+    assert new.data["today"][12] == 0
+    assert old.data["today"][12] == 2
+    assert aioclient_mock.call_count == 1
+    await tick(hass, freezer, 899)
+    assert aioclient_mock.call_count == 1
+    await tick(hass, freezer, 3)
+    assert aioclient_mock.call_count == 2
+
+
+async def test_early_coordinator_timer_retries_at_api_deadline(
+    hass, entry, schedule, aioclient_mock, freezer
+):
+    start = dt_util.utcnow().replace(microsecond=800_000)
+    freezer.move_to(start)
+    aioclient_mock.get(API_URL, json=[wire(schedule)])
+    with patch(
+        "homeassistant.helpers.update_coordinator.randint", return_value=200_000
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert aioclient_mock.call_count == 1
+
+        early = start + timedelta(seconds=899.5)
+        freezer.move_to(early)
+        async_fire_time_changed_exact(hass, early)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert aioclient_mock.call_count == 1
+
+        after_deadline = start + timedelta(seconds=901.5)
+        freezer.move_to(after_deadline)
+        async_fire_time_changed_exact(hass, after_deadline)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert aioclient_mock.call_count == 2
 
 
 async def test_legacy_interval_is_raised_without_changing_identity(

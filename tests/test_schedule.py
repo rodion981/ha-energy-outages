@@ -8,8 +8,8 @@ from custom_components.alerts_energy_outages.coordinator import (
     format_boundary,
     format_periods,
     outage_periods,
-    schedule_day_status,
 )
+from custom_components.alerts_energy_outages.schedule import schedule_day_status
 
 
 @pytest.mark.parametrize(

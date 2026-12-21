@@ -40,7 +40,7 @@ def event_id(hass, entry):
 async def setup(hass, entry):
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    return hass.data[DOMAIN][entry.entry_id], event_id(hass, entry)
+    return entry.runtime_data, event_id(hass, entry)
 
 
 async def test_changed_periods_both_days_are_one_event(hass, entry, schedule):
@@ -246,7 +246,7 @@ async def test_reload_is_quiet_and_identity_is_preserved(hass, entry, schedule):
         assert state.state == previous.state
         assert state.attributes["changes"] == previous.attributes["changes"]
         fetch.return_value = [changed]
-        await hass.data[DOMAIN][entry.entry_id].async_refresh()
+        await entry.runtime_data.async_refresh()
         assert hass.states.get(entity) == state
 
 
@@ -294,7 +294,7 @@ async def test_possible_only_restore_and_classification_notifications(
         fetch.return_value = [{**changed, "today": []}]
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         fetch.return_value = [changed]
         await coordinator.async_refresh()
         await hass.async_block_till_done()
@@ -358,7 +358,7 @@ async def test_shared_queues_have_independent_events(hass, entry, schedule):
         await first.async_refresh()
         assert hass.states.get(first_event).state != "unknown"
         assert hass.states.get(other_event).state == "unknown"
-        assert first.source is hass.data[DOMAIN][other.entry_id].source
+        assert first.source is other.runtime_data.source
 
 
 @pytest.fixture

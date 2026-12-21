@@ -336,7 +336,7 @@ async def test_transport_disconnect_makes_only_one_request(hass, socket_enabled)
                 f"http://127.0.0.1:{port}",
             ),
             patch(
-                "custom_components.alerts_energy_outages.credentials.API_KEY",
+                "custom_components.alerts_energy_outages.api.API_KEY",
                 "fake-local-test-key",
             ),
         ):

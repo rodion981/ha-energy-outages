@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, TypeGuard
 
+from homeassistant.util import dt as dt_util
+
 from .const import SCHEDULE_TIME_ZONE
 
 # Convert source codes to first/second-half bits before taking the union.
@@ -102,3 +104,35 @@ def normalize_day(data: dict[str, Any], day: str) -> DaySchedule:
     ):
         raise ValueError("Expected 24 integer outage codes in the range 0..3")
     return DaySchedule(planned=planned.copy(), possible=possible.copy() or [0] * 24)
+
+
+def schedule_day_status(
+    data: dict[str, Any] | None, day: str, now: datetime | None = None
+) -> str:
+    """Distinguish published schedules from missing, stale or invalid data."""
+    if not data or not data.get("schedule_found", True):
+        return "not_found"
+    today = (now or dt_util.utcnow()).astimezone(SCHEDULE_TIME_ZONE).date()
+    expected = today + timedelta(days=day == "tomorrow")
+    emergency = data.get(f"{day}Status") == "EmergencyShutdowns" or any(
+        isinstance(values, list)
+        and any(type(code) is int and code == 9 for code in values)
+        for values in (data.get(day), data.get(f"{day}Possible"))
+    )
+    if data.get(f"{day}Date") == expected.isoformat() and emergency:
+        return "emergency"
+    hours = data.get(day)
+    if hours is None or hours == []:
+        return "unpublished"
+    try:
+        normalized = normalize_day(data, day)
+    except ValueError:
+        return "invalid"
+    if data.get(f"{day}Date") != expected.isoformat():
+        return "stale"
+    source_status = data.get(f"{day}Status")
+    if source_status == "NoShutdowns":
+        return "published" if not any(normalized.planned) else "invalid"
+    if source_status != "ScheduleApplies":
+        return "unpublished"
+    return "published"

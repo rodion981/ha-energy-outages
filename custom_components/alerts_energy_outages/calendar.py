@@ -8,7 +8,6 @@ from typing import Any
 from urllib.parse import quote
 
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -16,9 +15,11 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .const import CONF_ENTITY_UNIQUE_ID, DOMAIN, SITE_URL
-from .coordinator import AlertsEnergyCoordinator, schedule_day_status
+from .coordinator import AlertsEnergyConfigEntry, AlertsEnergyCoordinator
 from .forecast import dated_outage_periods, interval_outage_type, utc_midnight
-from .schedule import normalize_day
+from .schedule import normalize_day, schedule_day_status
+
+PARALLEL_UPDATES = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -66,11 +67,11 @@ def calendar_periods(data: dict[str, Any]) -> list[CalendarPeriod]:
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AlertsEnergyConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Add one read-only calendar to the existing queue device."""
-    async_add_entities([AlertsEnergyCalendar(hass.data[DOMAIN][entry.entry_id], entry)])
+    async_add_entities([AlertsEnergyCalendar(entry.runtime_data, entry)])
 
 
 class AlertsEnergyCalendar(CoordinatorEntity[AlertsEnergyCoordinator], CalendarEntity):
@@ -82,7 +83,7 @@ class AlertsEnergyCalendar(CoordinatorEntity[AlertsEnergyCoordinator], CalendarE
     _attr_supported_features = 0
 
     def __init__(
-        self, coordinator: AlertsEnergyCoordinator, entry: ConfigEntry
+        self, coordinator: AlertsEnergyCoordinator, entry: AlertsEnergyConfigEntry
     ) -> None:
         super().__init__(coordinator)
         identity = (

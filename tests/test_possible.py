@@ -13,10 +13,12 @@ from homeassistant.helpers import entity_registry as er
 from custom_components.alerts_energy_outages.const import DOMAIN
 from custom_components.alerts_energy_outages.coordinator import (
     outage_periods,
-    schedule_day_status,
 )
 from custom_components.alerts_energy_outages.forecast import schedule_forecast
-from custom_components.alerts_energy_outages.schedule import normalize_day
+from custom_components.alerts_energy_outages.schedule import (
+    normalize_day,
+    schedule_day_status,
+)
 
 FETCH = (
     "custom_components.alerts_energy_outages.api.AlertsEnergyApi.async_get_schedules"
@@ -245,7 +247,7 @@ async def test_unusable_possible_data_is_not_a_zero_outage(
                 "sensor", DOMAIN, f"{entry.unique_id}_{key}"
             )
 
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         fetch.return_value = [{**schedule, "todayPossible": possible}]
         await coordinator.async_refresh()
         assert hass.states.get(sensor("today")).state == "unavailable"

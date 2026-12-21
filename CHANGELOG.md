@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.8.0-rc.1 (unreleased)
+
+### English
+
+- Keep new schedules visible when saving an API response fails. Report storage errors, retry the write within the cooldown without another GET, and require a confirmed reservation before each new request.
+- Let Home Assistant retry setup after a temporary storage read failure. Show a retryable error in the setup and reconfiguration forms and update runtime diagnostics when the reason for consecutive failures changes.
+- Keep shared polling active for other queues during reload or unload. Let an in-flight request finish and save its outcome before rebuilding the last regional poller. Preserve existing entity IDs, polling settings and the 15-minute regional minimum.
+- Use the same reference time for a forecast and its planned/possible outage classification.
+- Verify clean setup, reload and unload with a loopback API on HA 2024.6.0, 2026.10.0 and 2026.12.3.
+
+### Українською
+
+- Новий графік лишається доступним, якщо відповідь API не вдалося записати. Діагностика показує помилку сховища, оновлення в межах паузи повторює запис без нового GET, а кожен новий запит потребує підтвердженого резервування.
+- Home Assistant повторює запуск після тимчасового збою читання сховища. Форми додавання й переналаштування дозволяють повторити спробу. Діагностика оновлюється, коли змінюється причина послідовних помилок.
+- Спільне опитування триває для інших черг під час reload та unload. Перед повторним створенням останнього poller області поточний запит завершується і зберігає результат. Збережено ідентифікатори сутностей, налаштування опитування та мінімум 15 хв на область.
+- Прогноз і класифікація відключення як планового чи можливого використовують один час відліку.
+- Чисте встановлення, reload та unload перевіряються з локальним API на HA 2024.6.0, 2026.10.0 і 2026.12.3.
+
 ## v2.7.2 (2026-12-19)
 
 - Show safe setup/reconfiguration failure details in the form and warning log: HTTP status, timeout, connection, JSON, response validation or storage error. Preserve the original failure and retry countdown while a request is deferred, including after restart.

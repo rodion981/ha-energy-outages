@@ -172,7 +172,7 @@ async def test_missing_optional_fields_unknown_and_empty_list_off(
         for key in ("emergency_notices", "today_checked_at", "tomorrow_checked_at"):
             assert hass.states.get(ids[key]).state == "unknown"
         fetch.return_value = [{**schedule, "today_announcements": []}]
-        await hass.data[DOMAIN][entry.entry_id].async_refresh()
+        await entry.runtime_data.async_refresh()
         assert hass.states.get(ids["emergency_notices"]).state == "off"
 
 
@@ -188,7 +188,7 @@ async def test_notice_start_expiry_during_cached_failure_without_polling(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         ids = entities(hass, entry)
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         assert hass.states.get(ids["emergency_notices"]).state == "off"
         fetch.side_effect = AlertsEnergyApiError("offline")
         await coordinator.async_refresh()
@@ -221,16 +221,16 @@ async def test_cancel_recovery_and_reload_preserve_identity(hass, entry, schedul
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         ids = entities(hass, entry)
-        source = hass.data[DOMAIN][entry.entry_id].source
+        source = entry.runtime_data.source
         assert source._unsub_announcements is not None
         fetch.return_value = [
             {**schedule, "today_announcements": [notice(state="cancelled")]}
         ]
-        await hass.data[DOMAIN][entry.entry_id].async_refresh()
+        await entry.runtime_data.async_refresh()
         assert hass.states.get(ids["emergency_notices"]).state == "off"
         assert source._unsub_announcements is None
         fetch.side_effect = AlertsEnergyApiError("offline")
-        await hass.data[DOMAIN][entry.entry_id].async_refresh()
+        await entry.runtime_data.async_refresh()
         assert hass.states.get(ids["emergency_notices"]).state == "off"
         fetch.side_effect = None
         fetch.return_value = [schedule]
@@ -239,7 +239,7 @@ async def test_cancel_recovery_and_reload_preserve_identity(hass, entry, schedul
         assert entities(hass, entry) == ids
         assert hass.states.get(ids["emergency_notices"]).state == "on"
         assert source._unsub_announcements is None
-        current = hass.data[DOMAIN][entry.entry_id].source
+        current = entry.runtime_data.source
         assert current._unsub_announcements is not None
         assert await hass.config_entries.async_unload(entry.entry_id)
         assert current._unsub_announcements is None
@@ -262,8 +262,8 @@ async def test_shared_timer_survives_first_entry_unload(hass, entry, schedule, f
                 assert await hass.config_entries.async_setup(current.entry_id)
         await hass.async_block_till_done()
         ids = entities(hass, other)
-        source = hass.data[DOMAIN][entry.entry_id].source
-        assert source is hass.data[DOMAIN][other.entry_id].source
+        source = entry.runtime_data.source
+        assert source is other.runtime_data.source
         assert await hass.config_entries.async_unload(entry.entry_id)
         assert source._unsub_announcements is not None
         expiry = NOW.replace(minute=7)
@@ -306,7 +306,7 @@ async def test_notice_notification_automation_no_recovery_or_reload_repeat(
             },
         )
         await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         fetch.return_value = [{**schedule, "today_announcements": [notice()]}]
         await coordinator.async_refresh()
         await hass.async_block_till_done()
@@ -327,7 +327,7 @@ async def test_shutdown_does_not_recreate_notice_timer(hass, entry, schedule):
     with patch(FETCH, return_value=[schedule]):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        source = hass.data[DOMAIN][entry.entry_id].source
+        source = entry.runtime_data.source
         assert await hass.config_entries.async_unload(entry.entry_id)
         source._schedule_announcement_boundary([schedule])
         assert source._unsub_announcements is None

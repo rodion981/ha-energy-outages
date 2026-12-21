@@ -43,7 +43,7 @@ async def test_cached_schedule_survives_transport_failure(
         ids = entities(hass, entry)
         before = {key: hass.states.get(entity).state for key, entity in ids.items()}
         fetch.side_effect = AlertsEnergyApiError("offline", reason=reason)
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         await coordinator.async_refresh()
         for key, entity in ids.items():
             if key != "data_status":
@@ -72,7 +72,7 @@ async def test_scheduled_failure_respects_minimum_then_restores_interval(
     with patch(FETCH, return_value=[schedule]) as fetch:
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        source = hass.data[DOMAIN][entry.entry_id].source
+        source = entry.runtime_data.source
         assert source.update_interval == timedelta(minutes=15)
         fetch.side_effect = AlertsEnergyApiError("offline")
         await advance(hass, freezer, 15 * 60 + 5)
@@ -101,7 +101,7 @@ async def test_recovery_preserves_configured_interval(
     with patch(FETCH, return_value=[schedule]) as fetch:
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         fetch.side_effect = AlertsEnergyApiError("offline")
         await coordinator.async_refresh()
         assert coordinator.source.update_interval == timedelta(minutes=minutes)
@@ -121,7 +121,7 @@ async def test_cached_clock_updates_and_date_expiry_with_polling_disabled(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         ids = entities(hass, entry)
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         fetch.side_effect = AlertsEnergyApiError("offline")
         await coordinator.async_refresh()
         assert hass.states.get(ids["outage_now"]).state == "on"
@@ -154,7 +154,7 @@ async def test_new_unusable_response_does_not_resurrect_previous_schedule(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         ids = entities(hass, entry)
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         bad = deepcopy(schedule)
         bad["tomorrow"] = []
         if kind == "invalid":
@@ -183,7 +183,7 @@ async def test_published_tomorrow_remains_independent_during_failure(
         await hass.async_block_till_done()
         ids = entities(hass, entry)
         fetch.side_effect = AlertsEnergyApiError("offline")
-        await hass.data[DOMAIN][entry.entry_id].async_refresh()
+        await entry.runtime_data.async_refresh()
         assert hass.states.get(ids["today"]).state == "unavailable"
         assert hass.states.get(ids["tomorrow"]).state == "No outages"
         assert hass.states.get(ids["tomorrow"]).attributes["data_is_cached"]
@@ -207,8 +207,8 @@ async def test_shared_retry_respects_option_changes_and_final_unload(
         other.add_to_hass(hass)
         assert await hass.config_entries.async_setup(other.entry_id)
         await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN][entry.entry_id]
-        assert coordinator.source is hass.data[DOMAIN][other.entry_id].source
+        coordinator = entry.runtime_data
+        assert coordinator.source is other.runtime_data.source
         fetch.side_effect = AlertsEnergyApiError("offline")
         await coordinator.async_refresh()
         hass.config_entries.async_update_entry(other, options={CONF_SCAN_INTERVAL: 3})

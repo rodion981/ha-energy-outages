@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from inspect import signature
 from typing import Any, Literal
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -16,6 +18,7 @@ from uuid import UUID, uuid4
 from aiohttp import ClientError, ClientSession, ClientTimeout, ContentTypeError
 from homeassistant.config_entries import current_entry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -28,8 +31,12 @@ from .const import (
     RETRY_INTERVAL_SECONDS,
     SITE_URL,
 )
+from .credentials import API_KEY
 
 STORAGE_KEY = f"{DOMAIN}.api"
+_STORE_SUPPORTS_EXECUTOR_SERIALIZATION = (
+    "serialize_in_event_loop" in signature(Store).parameters
+)
 
 
 def _persisted_path(path: str) -> bool:
@@ -62,8 +69,21 @@ async def async_get_api(hass: HomeAssistant) -> AlertsEnergyApi:
     lock = domain_data.setdefault("_api_lock", asyncio.Lock())
     async with lock:
         if "_api" not in domain_data:
-            store: Store[dict[str, Any]] = Store(hass, 1, STORAGE_KEY)
-            loaded = await store.async_load()
+            # Older Core versions already serialize Store data in their executor.
+            store_options = (
+                {"serialize_in_event_loop": False}
+                if _STORE_SUPPORTS_EXECUTOR_SERIALIZATION
+                else {}
+            )
+            store: Store[dict[str, Any]] = Store(
+                hass, 1, STORAGE_KEY, atomic_writes=True, **store_options
+            )
+            try:
+                loaded = await store.async_load()
+            except (OSError, HomeAssistantError):
+                raise AlertsEnergyApiError(
+                    "Cannot read Alerts Energy API state", code="storage_error"
+                ) from None
             stored = loaded if isinstance(loaded, dict) else {}
             identity = stored.get("instance_id")
             try:
@@ -191,6 +211,7 @@ class AlertsEnergyApi:
         self._instance_id = instance_id or str(uuid4())
         self._store = store
         self._requests: dict[str, dict[str, Any]] = {}
+        self._unsaved_responses: set[str] = set()
         self._locks: dict[str, asyncio.Lock] = {}
         self._save_lock = asyncio.Lock()
 
@@ -216,6 +237,13 @@ class AlertsEnergyApi:
                     continue
             except (KeyError, ValueError, TypeError, OverflowError):
                 continue
+            if state.get("in_flight") is True:
+                # The previous process may have sent the GET after saving its
+                # reservation. Start a full cooldown before making another attempt.
+                next_request = max(
+                    next_request,
+                    dt_util.utcnow().timestamp() + RETRY_INTERVAL_SECONDS,
+                )
             rows = state.get("rows")
             self._requests[path] = {
                 "next_request": next_request,
@@ -243,27 +271,77 @@ class AlertsEnergyApi:
             if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
                 self._requests[path]["rows"] = rows
 
-    async def async_save(self) -> None:
+    async def async_save(
+        self, *, allow_deferred: bool = False, pending_path: str | None = None
+    ) -> None:
         """Serialize shared regional state without persisting credentials."""
-        if self._store is not None:
-            async with self._save_lock:
-                try:
-                    await self._store.async_save(
-                        {
-                            "instance_id": self._instance_id,
-                            "requests": deepcopy(
-                                {
-                                    path: state
-                                    for path, state in self._requests.items()
-                                    if _persisted_path(path)
-                                }
-                            ),
-                        }
-                    )
-                except OSError:
-                    raise AlertsEnergyApiError(
-                        "Cannot persist Alerts Energy API state", code="storage_error"
-                    ) from None
+        if self._store is None:
+            return
+        async with self._save_lock:
+            if pending_path is not None and pending_path not in self._unsaved_responses:
+                return
+            write = asyncio.create_task(
+                self._async_confirm_save(self._store, allow_deferred=allow_deferred)
+            )
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                # An executor write can outlive cancellation. Keep it ordered
+                # ahead of the next save, including from a new client at setup.
+                while not write.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait({write})
+                if not write.cancelled():
+                    write.exception()
+                raise
+
+    async def _async_confirm_save(
+        self, store: Store[dict[str, Any]], *, allow_deferred: bool
+    ) -> None:
+        """Require Store to read back the exact snapshot just written."""
+        write_id = uuid4().hex
+        try:
+            if store.hass.is_stopping and not allow_deferred:
+                raise OSError("Home Assistant is stopping")
+            pending = {
+                path: self._requests[path]["rows"] for path in self._unsaved_responses
+            }
+            await store.async_save(
+                {
+                    "instance_id": self._instance_id,
+                    "write_id": write_id,
+                    # Request metadata changes in place. Cached rows are private
+                    # and replaced wholesale, so the writer can share those rows.
+                    "requests": {
+                        path: state.copy()
+                        for path, state in self._requests.items()
+                        if _persisted_path(path)
+                    },
+                }
+            )
+            if allow_deferred and store.hass.is_stopping:
+                # Core may queue the outcome for its final write during shutdown.
+                # Only the result of an already sent request can be deferred.
+                return
+            # Store can log an unsuccessful write and return normally.
+            saved = await store.async_load()
+            if (
+                store.hass.is_stopping
+                or not isinstance(saved, dict)
+                or saved.get("write_id") != write_id
+            ):
+                raise OSError("Write was not confirmed")
+            # Every write includes all paths. Leave responses replaced during
+            # this write pending until their own snapshot has been confirmed.
+            self._unsaved_responses.difference_update(
+                path
+                for path, rows in pending.items()
+                if self._requests[path]["rows"] is rows
+            )
+        except (OSError, HomeAssistantError):
+            raise AlertsEnergyApiError(
+                "Cannot persist Alerts Energy API state", code="storage_error"
+            ) from None
 
     @staticmethod
     def _schedule_path(area: str) -> str:
@@ -277,6 +355,13 @@ class AlertsEnergyApi:
         if "rows" not in state or not state.get("fetched_at"):
             return None
         return deepcopy(state["rows"]), datetime.fromtimestamp(state["fetched_at"], UTC)
+
+    def last_schedule_fetch(self, area: str) -> datetime | None:
+        """Read the receipt time without copying the cached regional rows."""
+        state = self._requests.get(self._schedule_path(area), {})
+        if "rows" in state and (fetched_at := state.get("fetched_at")):
+            return datetime.fromtimestamp(fetched_at, UTC)
+        return None
 
     def retry_delay(self, area: str) -> float:
         """Expose the shared server/local deadline to the regional timer."""
@@ -301,6 +386,12 @@ class AlertsEnergyApi:
 
     async def _async_get_rows(self, path: str) -> list[dict[str, Any]]:
         """Coalesce callers and enforce area quotas for flows, reload and polling."""
+        if not _persisted_path(path):
+            raise AlertsEnergyApiError(
+                "Unsupported Alerts Energy request path",
+                reason="invalid",
+                code="invalid_response",
+            )
         async with self._locks.setdefault(path, asyncio.Lock()):
             state = self._requests.setdefault(path, {})
             now = dt_util.utcnow().timestamp()
@@ -320,6 +411,8 @@ class AlertsEnergyApi:
                         http_status=state.get("http_status"),
                         deferred=True,
                     )
+                if path in self._unsaved_responses:
+                    await self.async_save(pending_path=path)
                 return deepcopy(state["rows"])
             # Record the attempt durably before network IO, including cancellation.
             previous = dict(state)
@@ -329,6 +422,7 @@ class AlertsEnergyApi:
                 reason="connection_error",
                 error_code="interrupted",
                 http_status=None,
+                in_flight=True,
             )
             try:
                 await self.async_save()
@@ -337,6 +431,9 @@ class AlertsEnergyApi:
                 state.clear()
                 state.update(previous)
                 raise
+            state["next_request"] = (
+                dt_util.utcnow().timestamp() + RETRY_INTERVAL_SECONDS
+            )
             try:
                 rows = await self._async_fetch_rows(path)
             except AlertsEnergyApiError as err:
@@ -355,7 +452,8 @@ class AlertsEnergyApi:
                     http_status=err.http_status,
                     next_request=dt_util.utcnow().timestamp() + delay,
                 )
-                await self.async_save()
+                state.pop("in_flight")
+                await self.async_save(allow_deferred=True)
                 raise AlertsEnergyApiError(
                     str(err),
                     reason=err.reason,
@@ -372,13 +470,14 @@ class AlertsEnergyApi:
             )
             state.pop("error_code", None)
             state.pop("http_status", None)
-            await self.async_save()
+            state.pop("in_flight")
+            if self._store is not None:
+                self._unsaved_responses.add(path)
+            await self.async_save(allow_deferred=True)
             return deepcopy(rows)
 
     async def _async_fetch_rows(self, path: str) -> list[dict[str, Any]]:
         """Read a list with safe errors: never include headers, body or credentials."""
-        from .credentials import API_KEY
-
         try:
             async with self._session.get(
                 f"{API_BASE_URL}/{path}",
@@ -468,7 +567,7 @@ class AlertsEnergyApi:
         for row in rows:
             if (
                 not isinstance(row.get("katottg"), str)
-                or not re.fullmatch(r"UA\d{17}", row["katottg"])
+                or not re.fullmatch(r"UA[0-9]{17}", row["katottg"])
                 or not isinstance(row.get("slug"), str)
                 or not re.fullmatch(r"[a-z0-9-]+", row["slug"])
                 or not isinstance(row.get("name"), str)

@@ -13,13 +13,41 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - run: pip install -r requirements-dev.txt
-      - run: pip install --no-deps homeassistant==2026.10.0
+      - run: pip install -r requirements-dev.txt -c https://raw.githubusercontent.com/home-assistant/core/2026.10.0/homeassistant/package_constraints.txt
       - run: ruff check .
       - run: ruff format --check .
       - run: python scripts/validate.py
       - run: mypy
       - run: pytest -q --cov --cov-report=term-missing
+  compatibility:
+    name: HA ${{ matrix.core }} smoke test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - core: "2024.6.0"
+            python: "3.12"
+          - core: "2026.10.0"
+            python: "3.14"
+          - core: "2026.12.3"
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Home Assistant
+        env:
+          HA_CORE: ${{ matrix.core }}
+        run: |
+          requirements=("homeassistant==$HA_CORE")
+          if [[ "$HA_CORE" == "2024.6.0" ]]; then
+            # The older ACME package imports a josepy 1.x API.
+            requirements+=("josepy<2")
+          fi
+          pip install "${requirements[@]}" -c "https://raw.githubusercontent.com/home-assistant/core/$HA_CORE/homeassistant/package_constraints.txt"
+      - run: python -m scripts.smoke_ha
   hassfest:
     runs-on: ubuntu-latest
     steps:

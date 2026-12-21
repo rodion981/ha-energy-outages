@@ -115,6 +115,7 @@ def test_dst_fall_repeated_hour_has_real_two_hour_duration(schedule):
     assert result.selected.start == datetime(2026, 10, 25, 0, tzinfo=UTC)
     assert result.selected.end == datetime(2026, 10, 25, 2, tzinfo=UTC)
     assert result.selected.duration_minutes == 120
+    assert result.selected.outage_type == "planned"
 
 
 def test_dst_spring_skips_nonexistent_hour(schedule):

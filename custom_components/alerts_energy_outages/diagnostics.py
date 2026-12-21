@@ -2,25 +2,27 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
-from .coordinator import AlertsEnergyCoordinator, schedule_day_status
-from .schedule import normalize_day
+from .coordinator import AlertsEnergyConfigEntry
+from .schedule import normalize_day, schedule_day_status
 from .source import emergency_notices, source_checked_at
 
 
 async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: ConfigEntry
+    hass: HomeAssistant, entry: AlertsEnergyConfigEntry
 ) -> dict[str, Any]:
     """Expose only update health and public schedule metadata."""
-    coordinator: AlertsEnergyCoordinator = hass.data[DOMAIN][entry.entry_id]
+    if not hasattr(entry, "runtime_data"):
+        return {"error": "entry_not_loaded"}
+    coordinator = entry.runtime_data
     data = coordinator.data or {}
     notices = emergency_notices(data)
-    return {
+    result: dict[str, Any] = {
         "area": coordinator.area,
         "data_status": coordinator.data_status,
         "last_successful_update": (
@@ -52,3 +54,15 @@ async def async_get_config_entry_diagnostics(
             for day in ("today", "tomorrow")
         },
     }
+    if error := coordinator.source.api_error:
+        now = dt_util.utcnow()
+        delay = coordinator.source.retry_delay
+        result["api_error"] = {
+            "error_code": error.code,
+            "http_status": error.http_status,
+            "deferred": error.deferred,
+            "retry_not_before": (now + timedelta(seconds=delay)).isoformat()
+            if delay
+            else None,
+        }
+    return result

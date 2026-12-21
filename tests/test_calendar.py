@@ -38,7 +38,7 @@ def calendar_entity(hass, entry):
 async def setup(hass, entry):
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    return hass.data[DOMAIN][entry.entry_id], calendar_entity(hass, entry)
+    return entry.runtime_data, calendar_entity(hass, entry)
 
 
 def test_cross_midnight_merges_and_marks_coverage_edges(schedule):

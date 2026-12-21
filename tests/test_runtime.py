@@ -7,9 +7,11 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
+from custom_components.alerts_energy_outages import async_unload_entry, calendar
 from custom_components.alerts_energy_outages.api import AlertsEnergyApiError
 from custom_components.alerts_energy_outages.const import (
     CONF_SCAN_INTERVAL,
+    DATA_AREAS,
     DEFAULT_OPERATOR,
     DOMAIN,
 )
@@ -36,6 +38,8 @@ async def test_setup_registry_reload(hass, entry, schedule):
     with patch(FETCH, return_value=[schedule]):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+        runtime = entry.runtime_data
+        assert entry.entry_id not in hass.data[DOMAIN]
         ids = entity_ids(hass, entry)
         assert len(ids) == 13
         assert hass.states.get(ids["today"]).state == "12:00–12:30"
@@ -48,14 +52,107 @@ async def test_setup_registry_reload(hass, entry, schedule):
         device_id = devices[0].id
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
-        assert entry.entry_id not in hass.data[DOMAIN]
+        assert not hasattr(entry, "runtime_data")
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+        assert entry.runtime_data is not runtime
         assert entity_ids(hass, entry) == ids
         assert (
             dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)[0].id
             == device_id
         )
+
+
+async def test_failed_platform_setup_clears_runtime_and_releases_area(
+    hass, entry, schedule
+):
+    with (
+        patch(FETCH, return_value=[schedule]),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            side_effect=RuntimeError("simulated platform setup failure"),
+        ),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert not hasattr(entry, "runtime_data")
+    assert not hass.data[DOMAIN][DATA_AREAS]
+    assert await async_get_config_entry_diagnostics(hass, entry) == {
+        "error": "entry_not_loaded"
+    }
+
+
+async def test_failed_calendar_setup_recovers_through_reload(hass, entry, schedule):
+    with patch(FETCH, return_value=[schedule]):
+        with patch.object(
+            calendar,
+            "async_setup_entry",
+            side_effect=RuntimeError("simulated calendar setup failure"),
+        ) as setup_calendar:
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+            setup_calendar.assert_awaited_once()
+
+        original = entry.runtime_data
+        partial_ids = entity_ids(hass, entry)
+        assert "outage_calendar" not in partial_ids
+        assert hass.states.get(partial_ids["today"]).state == "12:00–12:30"
+
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert original.source.users == 0
+        assert entry.runtime_data.source.users == 1
+        ids = entity_ids(hass, entry)
+        assert {key: ids[key] for key in partial_ids} == partial_ids
+        assert hass.states.get(ids["outage_calendar"]) is not None
+
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entity_ids(hass, entry) == ids
+
+
+async def test_consecutive_refresh_failures_publish_changed_reason(
+    hass, entry, schedule
+):
+    with patch(FETCH, return_value=[schedule]) as fetch:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data
+        status_id = entity_ids(hass, entry)["data_status"]
+
+        fetch.side_effect = AlertsEnergyApiError(
+            "rate limited", code="http_error", http_status=429
+        )
+        await coordinator.async_refresh()
+        assert hass.states.get(status_id).state == "connection_error"
+
+        fetch.side_effect = AlertsEnergyApiError(
+            "invalid JSON", reason="invalid", code="invalid_json"
+        )
+        await coordinator.async_refresh()
+        assert not coordinator.last_update_success
+        assert hass.states.get(status_id).state == "invalid"
+        diagnostic = await async_get_config_entry_diagnostics(hass, entry)
+        assert diagnostic["data_status"] == "invalid"
+        assert diagnostic["api_error"]["error_code"] == "invalid_json"
+
+
+async def test_failed_platform_unload_keeps_runtime_and_regional_owner(
+    hass, entry, schedule
+):
+    with patch(FETCH, return_value=[schedule]):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    runtime = entry.runtime_data
+    with patch.object(
+        hass.config_entries, "async_unload_platforms", return_value=False
+    ):
+        assert not await async_unload_entry(hass, entry)
+    assert entry.runtime_data is runtime
+    assert hass.data[DOMAIN][DATA_AREAS][runtime.area] is runtime.source
+    assert runtime.source.users == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert not hasattr(entry, "runtime_data")
 
 
 async def test_independent_days(hass, entry, schedule):
@@ -74,7 +171,7 @@ async def test_transport_failure_recovery(hass, entry, schedule):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         ids = entity_ids(hass, entry)
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         previous = {key: hass.states.get(item).state for key, item in ids.items()}
         fetch.side_effect = AlertsEnergyApiError("offline")
         await coordinator.async_refresh()

@@ -8,7 +8,6 @@ from typing import Any
 from urllib.parse import quote
 
 from homeassistant.components.event import EventEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import ExtraStoredData
@@ -23,13 +22,15 @@ from .const import (
     SITE_URL,
 )
 from .coordinator import (
+    AlertsEnergyConfigEntry,
     AlertsEnergyCoordinator,
     format_boundary,
     outage_periods,
     period_attributes,
-    schedule_day_status,
 )
-from .schedule import DaySchedule, normalize_day
+from .schedule import DaySchedule, normalize_day, schedule_day_status
+
+PARALLEL_UPDATES = 0
 
 
 def _slots(hours: list[int]) -> set[int]:
@@ -62,13 +63,11 @@ class ScheduleChangeStoredData(ExtraStoredData):
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AlertsEnergyConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Add a change event to the existing queue device."""
-    async_add_entities(
-        [AlertsEnergyScheduleChangeEvent(hass.data[DOMAIN][entry.entry_id], entry)]
-    )
+    async_add_entities([AlertsEnergyScheduleChangeEvent(entry.runtime_data, entry)])
 
 
 class AlertsEnergyScheduleChangeEvent(
@@ -82,7 +81,7 @@ class AlertsEnergyScheduleChangeEvent(
     _attr_icon = "mdi:calendar-sync"
 
     def __init__(
-        self, coordinator: AlertsEnergyCoordinator, entry: ConfigEntry
+        self, coordinator: AlertsEnergyCoordinator, entry: AlertsEnergyConfigEntry
     ) -> None:
         super().__init__(coordinator)
         identity = (

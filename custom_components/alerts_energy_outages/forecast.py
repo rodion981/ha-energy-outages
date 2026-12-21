@@ -7,8 +7,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from .const import SCHEDULE_TIME_ZONE
-from .coordinator import schedule_day_status
-from .schedule import normalize_day
+from .schedule import normalize_day, schedule_day_status
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,7 +91,7 @@ def schedule_forecast(data: dict[str, Any], now: datetime) -> ScheduleForecast:
             start=start,
             end=None if end == coverage_end else end,
             start_known=start != coverage_start,
-            outage_type=interval_outage_type(data, start, end),
+            outage_type=interval_outage_type(data, start, end, now=now),
         )
         if start <= now < end:
             current = window
@@ -106,12 +105,14 @@ def schedule_forecast(data: dict[str, Any], now: datetime) -> ScheduleForecast:
     )
 
 
-def interval_outage_type(data: dict[str, Any], start: datetime, end: datetime) -> str:
+def interval_outage_type(
+    data: dict[str, Any], start: datetime, end: datetime, *, now: datetime | None = None
+) -> str:
     """Classify actual UTC half hours, including repeated/skipped local hours."""
     schedules = {
         data[f"{day}Date"]: normalize_day(data, day)
         for day in ("today", "tomorrow")
-        if schedule_day_status(data, day) == "published"
+        if schedule_day_status(data, day, now) == "published"
     }
     kinds: set[str] = set()
     cursor = start.astimezone(UTC)

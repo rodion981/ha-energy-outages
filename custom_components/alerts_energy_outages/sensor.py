@@ -13,24 +13,24 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorEntityDescription,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from homeassistant.util import dt as dt_util
 
 from .const import CONF_ENTITY_UNIQUE_ID, DOMAIN, SITE_URL
 from .coordinator import (
+    AlertsEnergyConfigEntry,
     AlertsEnergyCoordinator,
     format_periods,
     outage_periods,
     period_attributes,
-    schedule_day_status,
 )
-from .forecast import ScheduleForecast, schedule_forecast
-from .schedule import normalize_day
+from .forecast import ScheduleForecast
+from .schedule import normalize_day, schedule_day_status
 from .source import source_checked_at
+
+PARALLEL_UPDATES = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -120,11 +120,11 @@ INFORMATION_DESCRIPTIONS = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AlertsEnergyConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up schedule sensors."""
-    coordinator: AlertsEnergyCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     async_add_entities(
         [
             *(
@@ -156,7 +156,7 @@ class AlertsEnergySensorBase(
     def __init__(
         self,
         coordinator: AlertsEnergyCoordinator,
-        entry: ConfigEntry,
+        entry: AlertsEnergyConfigEntry,
         description: SensorEntityDescription,
     ) -> None:
         super().__init__(coordinator)
@@ -254,14 +254,10 @@ class AlertsEnergyForecastSensor(AlertsEnergySensorBase):
         )
 
     @property
-    def _forecast(self) -> ScheduleForecast:
-        return schedule_forecast(self.coordinator.data, dt_util.utcnow())
-
-    @property
     def native_value(self) -> datetime | float | None:
         if not self.available:
             return None
-        forecast = self._forecast
+        forecast = self.coordinator.forecast
         if self.entity_description.key == "next_outage":
             return forecast.next_outage.start if forecast.next_outage else None
         if not forecast.selected:
@@ -272,7 +268,8 @@ class AlertsEnergyForecastSensor(AlertsEnergySensorBase):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        forecast = self._forecast if self.available else ScheduleForecast()
+        available = self.available
+        forecast = self.coordinator.forecast if available else ScheduleForecast()
         is_next = self.entity_description.key == "next_outage"
         window = forecast.next_outage if is_next else forecast.selected
         return {
@@ -293,7 +290,7 @@ class AlertsEnergyForecastSensor(AlertsEnergySensorBase):
             else None,
             "forecast_status": (
                 "unavailable"
-                if not self.available
+                if not available
                 else "no_outages_in_published_schedule"
                 if window is None
                 else "end_not_published"

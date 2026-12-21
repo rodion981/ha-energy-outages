@@ -9,25 +9,26 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .const import CONF_ENTITY_UNIQUE_ID, DOMAIN, SCHEDULE_TIME_ZONE, SITE_URL
-from .coordinator import AlertsEnergyCoordinator, schedule_day_status
-from .schedule import normalize_day
+from .coordinator import AlertsEnergyConfigEntry, AlertsEnergyCoordinator
+from .schedule import normalize_day, schedule_day_status
 from .source import emergency_notices
+
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: AlertsEnergyConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the current-outage sensor."""
-    coordinator: AlertsEnergyCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     async_add_entities(
         [
             AlertsEnergyOutageNow(coordinator, entry),
@@ -50,7 +51,7 @@ class AlertsEnergyOutageNow(
     def __init__(
         self,
         coordinator: AlertsEnergyCoordinator,
-        entry: ConfigEntry,
+        entry: AlertsEnergyConfigEntry,
     ) -> None:
         super().__init__(coordinator)
         identity = (
@@ -103,7 +104,7 @@ class AlertsEnergyEmergencyNotices(AlertsEnergyOutageNow):
     _attr_icon = "mdi:alert-outline"
 
     def __init__(
-        self, coordinator: AlertsEnergyCoordinator, entry: ConfigEntry
+        self, coordinator: AlertsEnergyCoordinator, entry: AlertsEnergyConfigEntry
     ) -> None:
         super().__init__(coordinator, entry)
         identity = (

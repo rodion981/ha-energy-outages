@@ -49,7 +49,7 @@ async def test_published_tomorrow_remains_usable_at_midnight(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         ids = entities(hass, entry)
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         receipt = coordinator.last_successful_update
         event_before = hass.states.get(ids["schedule_changed"]).state
         if offline:
@@ -200,7 +200,7 @@ async def test_rollover_expiry_and_new_response_do_not_reuse_old_day(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         ids = entities(hass, entry)
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         freezer.move_to(datetime(2026, 10, 7, 21, tzinfo=UTC))
         coordinator.source._handle_clock(datetime(2026, 10, 7, 21, tzinfo=UTC))
         assert hass.states.get(ids["today"]).state == "No outages"

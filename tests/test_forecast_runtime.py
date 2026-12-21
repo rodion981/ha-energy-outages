@@ -12,8 +12,8 @@ from custom_components.alerts_energy_outages.api import AlertsEnergyApiError
 from custom_components.alerts_energy_outages.const import (
     API_URL,
     CONF_SCAN_INTERVAL,
-    DOMAIN,
 )
+from custom_components.alerts_energy_outages.forecast import schedule_forecast
 
 FETCH = (
     "custom_components.alerts_energy_outages.api.AlertsEnergyApi.async_get_schedules"
@@ -33,9 +33,16 @@ def entities(hass, entry):
 async def test_forecast_types_and_clock_transition(hass, entry, schedule, freezer):
     schedule["today"][16] = 1
     hass.config_entries.async_update_entry(entry, options={CONF_SCAN_INTERVAL: 1440})
-    with patch(FETCH, return_value=[schedule]) as fetch:
+    with (
+        patch(FETCH, return_value=[schedule]) as fetch,
+        patch(
+            "custom_components.alerts_energy_outages.coordinator.schedule_forecast",
+            wraps=schedule_forecast,
+        ) as compute_forecast,
+    ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+        assert compute_forecast.call_count == 1
         ids = entities(hass, entry)
         assert len(ids) == 13
         next_state = hass.states.get(ids["next_outage"])
@@ -59,6 +66,7 @@ async def test_forecast_types_and_clock_transition(hass, entry, schedule, freeze
         async_fire_time_changed(hass, boundary)
         await hass.async_block_till_done()
         assert fetch.call_count == 1
+        assert compute_forecast.call_count == 2
         restoration = hass.states.get(ids["expected_restoration"])
         assert datetime.fromisoformat(restoration.state) == datetime(
             2026, 10, 7, 14, tzinfo=UTC
@@ -163,7 +171,7 @@ async def test_last_success_is_preserved_on_failure_then_recovers(
         ids = entities(hass, entry)
         stamp = hass.states.get(ids["last_successful_update"]).state
         fetch.side_effect = AlertsEnergyApiError("offline")
-        await hass.data[DOMAIN][entry.entry_id].async_refresh()
+        await entry.runtime_data.async_refresh()
         assert hass.states.get(ids["data_status"]).state == "connection_error"
         assert hass.states.get(ids["last_successful_update"]).state == stamp
         assert datetime.fromisoformat(
@@ -172,7 +180,7 @@ async def test_last_success_is_preserved_on_failure_then_recovers(
         assert hass.states.get(ids["expected_restoration"]).attributes["data_is_cached"]
         fetch.side_effect = None
         freezer.move_to(datetime(2026, 10, 7, 9, 1, tzinfo=UTC))
-        await hass.data[DOMAIN][entry.entry_id].async_refresh()
+        await entry.runtime_data.async_refresh()
         assert hass.states.get(ids["data_status"]).state == "published"
         assert datetime.fromisoformat(
             hass.states.get(ids["last_successful_update"]).state
@@ -187,7 +195,7 @@ async def test_invalid_api_payload_is_not_reported_as_network_error(
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     ids = entities(hass, entry)
-    await hass.data[DOMAIN][entry.entry_id].async_refresh()
+    await entry.runtime_data.async_refresh()
     assert hass.states.get(ids["data_status"]).state == "invalid"
 
 
@@ -226,7 +234,7 @@ async def test_timestamp_can_trigger_a_real_ha_automation(
         await hass.async_block_till_done()
         if api_offline:
             fetch.side_effect = AlertsEnergyApiError("offline")
-            await hass.data[DOMAIN][entry.entry_id].async_refresh()
+            await entry.runtime_data.async_refresh()
             assert hass.states.get(ids["next_outage"]).attributes["data_is_cached"]
         boundary = datetime(2026, 10, 7, 9, 30, 1, tzinfo=UTC)
         freezer.move_to(boundary)

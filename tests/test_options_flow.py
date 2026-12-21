@@ -92,12 +92,12 @@ async def test_live_options_reschedule_without_reload_and_survive_reload(
     with patch(FETCH, return_value=[schedule]) as fetch:
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         source = coordinator.source
         listeners = len(entry.update_listeners)
         assert source.update_interval == timedelta(minutes=15)
         await save_interval(hass, entry, 15)
-        assert hass.data[DOMAIN][entry.entry_id] is coordinator
+        assert entry.runtime_data is coordinator
         assert source.update_interval == timedelta(minutes=15)
         assert fetch.call_count == 1
         await advance(hass, freezer, 14 * 60)
@@ -112,7 +112,7 @@ async def test_live_options_reschedule_without_reload_and_survive_reload(
         assert len(entry.update_listeners) == listeners
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
-        reloaded = hass.data[DOMAIN][entry.entry_id].source
+        reloaded = entry.runtime_data.source
         assert reloaded is not source
         assert reloaded.update_interval == timedelta(minutes=20)
         assert len(entry.update_listeners) == listeners
@@ -143,8 +143,8 @@ async def test_shared_interval_tracks_enabled_entries_and_unload(hass, entry, sc
         other.add_to_hass(hass)
         assert await hass.config_entries.async_setup(other.entry_id)
         await hass.async_block_till_done()
-        source = hass.data[DOMAIN][entry.entry_id].source
-        assert source is hass.data[DOMAIN][other.entry_id].source
+        source = entry.runtime_data.source
+        assert source is other.runtime_data.source
         assert source.update_interval == timedelta(minutes=15)
         assert fetch.call_count == 1
         hass.config_entries.async_update_entry(other, pref_disable_polling=True)
@@ -170,7 +170,7 @@ async def test_disabled_polling_stays_stopped_and_clock_still_runs(
     with patch(FETCH, return_value=[schedule]) as fetch:
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        coordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator = entry.runtime_data
         assert coordinator.last_update_success
         await save_interval(hass, entry, 15)
         with patch.object(coordinator, "async_update_listeners") as clock:
@@ -203,8 +203,8 @@ async def test_regions_keep_independent_polling_options(hass, entry, schedule):
         other.add_to_hass(hass)
         assert await hass.config_entries.async_setup(other.entry_id)
         await hass.async_block_till_done()
-        source = hass.data[DOMAIN][entry.entry_id].source
-        other_source = hass.data[DOMAIN][other.entry_id].source
+        source = entry.runtime_data.source
+        other_source = other.runtime_data.source
         assert source is not other_source
         assert source.update_interval == timedelta(minutes=15)
         assert other_source.update_interval == timedelta(minutes=30)
